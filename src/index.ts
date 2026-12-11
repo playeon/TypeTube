@@ -126,6 +126,9 @@ function sleep(ms: number): Promise<void> {
 }
 
 function unwrapEnvelope<T>(res: any): T {
+  if (res && typeof res === 'object' && (res._gz instanceof Uint8Array || Buffer.isBuffer(res._gz))) {
+    res = unpack(gunzipSync(res._gz));
+  }
   if (res && typeof res === 'object') {
     if (res.success === false || res.ok === false) {
       const err = res.error ?? {};
@@ -371,7 +374,7 @@ export class TypeTubeClient {
 
     if (this.transport === 'rpc') {
       await this.connect();
-      const payload = { ...cleaned };
+      const payload: Record<string, unknown> = { ...cleaned, _gz: 1 };
       if (this.autoAuth && method !== 'auth/token') {
         if (this.token && payload.token === undefined) payload.token = this.token;
         else if (apiKey && payload.apiKey === undefined && payload.api_key === undefined) {

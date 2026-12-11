@@ -1,6 +1,6 @@
 {
   "name": "typetube",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Official zero-dependency TypeScript/JavaScript SDK for TypeTube (18 platforms, up to 4K/HiFi, 3+ Gbps streaming downloads)",
   "type": "module",
   "main": "./dist/index.js",
