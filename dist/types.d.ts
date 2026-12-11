@@ -1,10 +1,7 @@
 export type Platform = 'YouTube' | 'YouTube Music' | 'Spotify' | 'Apple Music' | 'Deezer' | 'SoundCloud' | 'JioSaavn' | 'Tidal' | 'Audiomack' | 'Gaana' | 'Audius' | 'Hearthis' | 'Mixcloud' | 'X' | 'Pinterest' | (string & {});
 export type PlatformScope = 'auto' | 'universal' | 'music' | 'media' | 'youtube' | 'youtube-music' | 'youtube_music' | 'spotify' | 'apple-music' | 'deezer' | 'soundcloud' | 'jiosaavn' | 'tidal' | 'audiomack' | 'gaana' | 'audius' | 'hearthis' | 'mixcloud' | 'x' | 'pinterest' | 'mxplayer' | 'primevideo' | (string & {});
-/** Per-call transport controls (stripped before params reach the server). */
 export interface RequestControl {
-    /** Override the client-wide timeout for this one call. */
     timeoutMs?: number;
-    /** Abort signal (REST transport only). */
     signal?: AbortSignal;
 }
 export interface Thumbnail {
@@ -95,7 +92,6 @@ export interface MediaResult {
         height?: number | null;
     }>;
     meta?: MediaMeta;
-    /** Present on results returned by a client (bound to that client). */
     downloadAudio?: (options?: DownloadOptions) => Promise<DownloadResult>;
     downloadVideo?: (options?: DownloadOptions) => Promise<DownloadResult>;
     downloadMedia?: (options?: DownloadMediaOptions) => Promise<DownloadResult>;
@@ -193,9 +189,14 @@ export interface PlaylistResult {
     [key: string]: any;
 }
 export interface BrowseOptions extends RequestControl {
+    platform?: PlatformScope;
     cursor?: string;
     country?: string;
     cache?: 'hit' | 'miss' | 'reset';
+}
+export interface RadioOptions extends BrowseOptions {
+    artist?: string;
+    playlist?: string;
 }
 export interface QuotaResult {
     success?: boolean;
@@ -228,7 +229,7 @@ export interface ClientAuthOptions {
     apiKey?: string;
     token?: string;
 }
-export type TransportType = 'neat' | 'rest';
+export type TransportType = 'rpc' | 'neat' | 'rest';
 export interface ClientOptions {
     host?: string;
     port?: number;
@@ -240,5 +241,25 @@ export interface ClientOptions {
     origin?: number;
     timeoutMs?: number;
     autoAuth?: boolean;
+    /**
+     * When an SRT token is rejected (HTTP 401) and an API key is available, transparently
+     * re-exchange the key for a fresh token and retry the request once. Default: true.
+     */
+    autoRefreshToken?: boolean;
+    /**
+     * On a dropped neat socket, transparently reconnect and retry the request once.
+     * Default: true.
+     */
+    autoReconnect?: boolean;
+    /**
+     * When the server returns 429 (rate limit / quota), wait the advertised `retryAfter`
+     * seconds and retry automatically, up to `maxRateLimitRetries` times. Default: false
+     * (the 429 is thrown so the caller can decide).
+     */
+    retryOn429?: boolean;
+    /** Maximum automatic retries when `retryOn429` is enabled. Default: 2. */
+    maxRateLimitRetries?: number;
+    /** Cap on how long a single `retryOn429` wait may be, in seconds. Default: 60. */
+    maxRetryAfterSeconds?: number;
 }
 //# sourceMappingURL=types.d.ts.map

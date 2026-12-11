@@ -65,11 +65,11 @@ function decodePayload(payload: Buffer): any {
     return unpack(payload);
   }
   const first = payload[0];
-  if (first === 0x7B /* { */ || first === 0x5B /* [ */) {
+  if (first === 0x7B  || first === 0x5B ) {
     try {
       return JSON.parse(payload.toString("utf8"));
     } catch {
-      /* fall through to utf8 string */
+
     }
   }
   return payload.toString("utf8");

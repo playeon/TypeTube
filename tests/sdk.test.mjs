@@ -26,8 +26,8 @@ test('NeatPack round-trips all primitive and nested types', () => {
     t: true,
     f: false,
     i32: -42,
-    ts: 1767225600000, // safe int > int32 -> TAG_INT64 / TAG_FLOAT64 -> JS number
-    big: 9007199254740993n, // > MAX_SAFE_INTEGER -> bigint
+    ts: 1767225600000,
+    big: 9007199254740993n,
     flt: 3.14159,
     str: 'hello 🎵 world',
     bin: Buffer.from([1, 2, 3, 4]),
@@ -95,7 +95,7 @@ test('NeatClient & TypeTubeClient handle fragmented frames, parallel RPCs, ping,
                 audioStreams: [],
               }),
             );
-            // Send intentionally fragmented (serialized per socket) to test reassembly
+
             const mid = Math.floor(resp.length / 2);
             const parts = [resp.subarray(0, 7), resp.subarray(7, mid), resp.subarray(mid)];
             socket._writeQueue = (socket._writeQueue || Promise.resolve()).then(async () => {
@@ -105,7 +105,7 @@ test('NeatClient & TypeTubeClient handle fragmented frames, parallel RPCs, ping,
               }
             });
           } else if (method === 'slow') {
-            // Never reply -> triggers timeout
+
           } else if (method === 'native-error') {
             socket.write(encodeErrorFrame(ORIGIN_GENERIC, traceId, 'BOOM', 'Native RPC error'));
           } else if (method === 'envelope-error') {

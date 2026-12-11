@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { TypeTubeError } from "./errors.js";
 import type {
   MediaResult,
@@ -50,31 +52,60 @@ async function probeContentLength(url: string): Promise<number> {
 export async function downloadStreamUrl(
   url: string,
   options: DownloadOptions = {},
-  stage: DownloadProgress["stage"] = "downloading"
-): Promise<{ buffer: Buffer; size: number }> {
+  stage: DownloadProgress["stage"] = "downloading",
+  outputPath?: string
+): Promise<{ buffer?: Buffer; size: number; output?: string }> {
   const headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
   };
 
   const totalLength = await probeContentLength(url);
-  const workers = Math.max(1, Math.min(16, options.workers || 4));
-  const chunkSize = Math.max(262144, options.chunkSize || 1048576 * 2);
+  const workers = Math.max(1, Math.min(16, options.workers || 6));
+  const chunkSize = Math.max(262144, options.chunkSize || 1048576 * 8);
 
+  // Small or unknown-length downloads: single request. Stream straight to disk when an
+  // output path is given so the whole file never lands in memory.
   if (totalLength <= 0 || totalLength <= chunkSize) {
     const res = await fetch(url, { headers });
     if (!res.ok) {
       throw new TypeTubeError(`Download failed with status ${res.status}`, "DOWNLOAD_FAILED", res.status);
     }
-    const arrayBuffer = await res.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
-    if (options.onProgress) {
-      options.onProgress({
-        downloadedBytes: buf.length,
-        totalBytes: buf.length,
-        percent: 100,
-        speedBps: 0,
-        stage
+
+    if (outputPath) {
+      await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
+      if (!res.body) throw new TypeTubeError("Empty download response body", "DOWNLOAD_FAILED", 502);
+      let downloaded = 0;
+      const startTime = Date.now();
+      const source = Readable.fromWeb(res.body as any);
+      source.on("data", (c: Buffer) => {
+        downloaded += c.length;
+        if (options.onProgress) {
+          const elapsed = Math.max(1, (Date.now() - startTime) / 1000);
+          options.onProgress({
+            downloadedBytes: downloaded,
+            totalBytes: totalLength > 0 ? totalLength : downloaded,
+            percent: totalLength > 0 ? Math.min(100, Math.round((downloaded / totalLength) * 1000) / 10) : 0,
+            speedBps: Math.round(downloaded / elapsed),
+            stage
+          });
+        }
       });
+      try {
+        await pipeline(source, fs.createWriteStream(outputPath));
+      } catch (e) {
+        await fs.promises.unlink(outputPath).catch(() => {});
+        throw new TypeTubeError(
+          `Download failed while writing to disk: ${e instanceof Error ? e.message : String(e)}`,
+          "DOWNLOAD_FAILED",
+          500
+        );
+      }
+      return { size: downloaded, output: outputPath };
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (options.onProgress) {
+      options.onProgress({ downloadedBytes: buf.length, totalBytes: buf.length, percent: 100, speedBps: 0, stage });
     }
     return { buffer: buf, size: buf.length };
   }
@@ -88,7 +119,16 @@ export async function downloadStreamUrl(
     curr = end + 1;
   }
 
-  const chunks: Buffer[] = new Array(chunkRanges.length);
+  // With an output path, each chunk is written to its offset in the file and never retained,
+  // so peak memory is ~ workers x chunkSize instead of the whole file.
+  let fh: fs.promises.FileHandle | null = null;
+  const chunks: Buffer[] | null = outputPath ? null : new Array(chunkRanges.length);
+  if (outputPath) {
+    await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
+    fh = await fs.promises.open(outputPath, "w");
+    await fh.truncate(totalLength);
+  }
+
   let downloadedBytes = 0;
   const startTime = Date.now();
   let queuePos = 0;
@@ -114,7 +154,11 @@ export async function downloadStreamUrl(
           }
           const ab = await res.arrayBuffer();
           const chunkBuf = Buffer.from(ab);
-          chunks[item.index] = chunkBuf;
+          if (fh) {
+            await fh.write(chunkBuf, 0, chunkBuf.length, item.start);
+          } else {
+            chunks![item.index] = chunkBuf;
+          }
           downloadedBytes += chunkBuf.length;
           ok = true;
 
@@ -144,10 +188,23 @@ export async function downloadStreamUrl(
     }
   }
 
-  const workerPromises = Array.from({ length: workers }, () => workerLoop());
-  await Promise.all(workerPromises);
+  try {
+    const workerPromises = Array.from({ length: workers }, () => workerLoop());
+    await Promise.all(workerPromises);
+  } catch (e) {
+    if (fh) {
+      await fh.close().catch(() => {});
+      await fs.promises.unlink(outputPath!).catch(() => {});
+    }
+    throw e;
+  }
 
-  const fullBuffer = Buffer.concat(chunks);
+  if (fh) {
+    await fh.close();
+    return { size: totalLength, output: outputPath };
+  }
+
+  const fullBuffer = Buffer.concat(chunks!);
   return { buffer: fullBuffer, size: fullBuffer.length };
 }
 
@@ -221,22 +278,14 @@ export function selectVideoStream(media: MediaResult, quality?: string): VideoSt
 export async function downloadAudio(media: MediaResult, options: DownloadOptions = {}): Promise<DownloadResult> {
   const quality = typeof options.quality === "object" ? options.quality?.audio : options.quality;
   const stream = selectAudioStream(media, quality);
-  const { buffer, size } = await downloadStreamUrl(stream.url, options, "downloading_audio");
 
   if (options.output) {
     const fullPath = path.resolve(options.output);
-    const dir = path.dirname(fullPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    await fs.promises.writeFile(fullPath, buffer);
-    return {
-      output: fullPath,
-      buffer,
-      size,
-      mimeType: stream.mimeType,
-      title: media.title
-    };
+    const { size } = await downloadStreamUrl(stream.url, options, "downloading_audio", fullPath);
+    return { output: fullPath, size, mimeType: stream.mimeType, title: media.title };
   }
 
+  const { buffer, size } = await downloadStreamUrl(stream.url, options, "downloading_audio");
   return {
     buffer,
     size,
@@ -248,22 +297,14 @@ export async function downloadAudio(media: MediaResult, options: DownloadOptions
 export async function downloadVideo(media: MediaResult, options: DownloadOptions = {}): Promise<DownloadResult> {
   const quality = typeof options.quality === "object" ? options.quality?.video : options.quality;
   const stream = selectVideoStream(media, quality);
-  const { buffer, size } = await downloadStreamUrl(stream.url, options, "downloading_video");
 
   if (options.output) {
     const fullPath = path.resolve(options.output);
-    const dir = path.dirname(fullPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    await fs.promises.writeFile(fullPath, buffer);
-    return {
-      output: fullPath,
-      buffer,
-      size,
-      mimeType: stream.mimeType,
-      title: media.title
-    };
+    const { size } = await downloadStreamUrl(stream.url, options, "downloading_video", fullPath);
+    return { output: fullPath, size, mimeType: stream.mimeType, title: media.title };
   }
 
+  const { buffer, size } = await downloadStreamUrl(stream.url, options, "downloading_video");
   return {
     buffer,
     size,
@@ -325,11 +366,6 @@ export async function downloadMedia(media: MediaResult, options: DownloadMediaOp
 
   const audioStream = selectAudioStream(media, audioQuality || "highest");
 
-  const [videoRes, audioRes] = await Promise.all([
-    downloadStreamUrl(videoStream.url, options, "downloading_video"),
-    downloadStreamUrl(audioStream.url, options, "downloading_audio")
-  ]);
-
   const ffmpegCmd = options.ffmpegPath || "ffmpeg";
   const tmpDir = os.tmpdir();
   const idPrefix = `tt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -339,8 +375,11 @@ export async function downloadMedia(media: MediaResult, options: DownloadMediaOp
     ? path.resolve(options.output)
     : path.join(tmpDir, `${idPrefix}_muxed.mp4`);
 
-  await fs.promises.writeFile(tmpVideo, videoRes.buffer);
-  await fs.promises.writeFile(tmpAudio, audioRes.buffer);
+  // Stream both tracks straight to temp files (ffmpeg needs files anyway); never buffer them whole.
+  const [videoRes, audioRes] = await Promise.all([
+    downloadStreamUrl(videoStream.url, options, "downloading_video", tmpVideo),
+    downloadStreamUrl(audioStream.url, options, "downloading_audio", tmpAudio)
+  ]);
 
   if (options.onProgress) {
     options.onProgress({
@@ -398,22 +437,22 @@ export async function downloadMedia(media: MediaResult, options: DownloadMediaOp
     await fs.promises.unlink(tmpAudio);
   } catch (_) {}
 
-  const muxedBuffer = await fs.promises.readFile(finalOutput);
-
-  if (!options.output) {
-    try {
-      await fs.promises.unlink(finalOutput);
-    } catch (_) {}
+  // When the caller wants a file, return the path without loading the muxed result into memory.
+  if (options.output) {
+    const { size } = await fs.promises.stat(finalOutput);
     return {
-      buffer: muxedBuffer,
-      size: muxedBuffer.length,
+      output: finalOutput,
+      size,
       mimeType: "video/mp4",
       title: media.title
     };
   }
 
+  const muxedBuffer = await fs.promises.readFile(finalOutput);
+  try {
+    await fs.promises.unlink(finalOutput);
+  } catch (_) {}
   return {
-    output: finalOutput,
     buffer: muxedBuffer,
     size: muxedBuffer.length,
     mimeType: "video/mp4",

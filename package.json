@@ -1,7 +1,7 @@
 {
-  "name": "typetube-sdk",
-  "version": "1.0.0",
-  "description": "Independent TypeScript/JavaScript SDK for the TypeTube API (raw-TCP Neat RPC + REST)",
+  "name": "typetube",
+  "version": "4.0.0",
+  "description": "Official zero-dependency TypeScript/JavaScript SDK for TypeTube (18 platforms, up to 4K/HiFi, 3+ Gbps streaming downloads)",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,11 +15,12 @@
   "files": [
     "dist",
     "src",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xysushi9/typetube-sdk.git"
+    "url": "git+https://github.com/playeon/TypeTube.git"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -27,7 +28,8 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "keywords": [
     "typetube",
@@ -35,11 +37,21 @@
     "youtube-music",
     "sdk",
     "neat",
-    "media"
+    "media",
+    "rpc"
   ],
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
+  },
+  "author": "TypeTube",
+  "homepage": "https://github.com/playeon/TypeTube#readme",
+  "bugs": {
+    "url": "https://github.com/playeon/TypeTube/issues"
+  },
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
   }
 }

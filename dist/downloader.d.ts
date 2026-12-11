@@ -1,7 +1,8 @@
 import type { MediaResult, AudioStream, VideoStream, DownloadOptions, DownloadMediaOptions, DownloadResult, DownloadProgress } from "./types.js";
-export declare function downloadStreamUrl(url: string, options?: DownloadOptions, stage?: DownloadProgress["stage"]): Promise<{
-    buffer: Buffer;
+export declare function downloadStreamUrl(url: string, options?: DownloadOptions, stage?: DownloadProgress["stage"], outputPath?: string): Promise<{
+    buffer?: Buffer;
     size: number;
+    output?: string;
 }>;
 export declare function selectAudioStream(media: MediaResult, quality?: string): AudioStream;
 export declare function selectVideoStream(media: MediaResult, quality?: string): VideoStream;

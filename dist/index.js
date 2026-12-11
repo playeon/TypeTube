@@ -1,4 +1,6 @@
+import { gunzipSync } from 'node:zlib';
 import { NeatClient } from './neat-client.js';
+import { unpack } from './neatpack.js';
 import { TypeTubeError } from './errors.js';
 import { downloadAudio, downloadVideo, downloadMedia } from './downloader.js';
 import { canonicalPlatform } from './platforms.js';
@@ -7,14 +9,12 @@ export { TypeTubeError } from './errors.js';
 export { downloadAudio, downloadVideo, downloadMedia } from './downloader.js';
 export { canonicalPlatform, platformKey, PLATFORM_METHODS } from './platforms.js';
 export { NeatClient } from './neat-client.js';
-/** Keys used to control the request itself — never forwarded to the server. */
 const CONTROL_KEYS = ['timeoutMs', 'signal'];
 function isMediaResult(value) {
     return (typeof value === 'object' &&
         value !== null &&
         ('audioStreams' in value || 'videoStreams' in value || 'bestAudio' in value));
 }
-/** Build the data params for a call, separating server params from control opts. */
 function splitOptions(options) {
     const params = {};
     const control = {};
@@ -30,7 +30,6 @@ function splitOptions(options) {
     }
     return { params, control };
 }
-/** Merge a string|object input with option params into a single param bag. */
 function normalizeInput(input, params = {}) {
     const out = { ...params };
     if (typeof input === 'string') {
@@ -64,20 +63,43 @@ function buildQueryString(params) {
     const qs = sp.toString();
     return qs ? `?${qs}` : '';
 }
-/**
- * Unwrap a TypeTube response envelope.
- *
- * The server replies with flat envelopes: `{ success: true, ...fields }` on
- * success and `{ success: false, error: { code, message } }` on failure. (An
- * `{ ok, data }` shape is also tolerated for forward-compatibility.) Error
- * envelopes are turned into thrown `TypeTubeError`s so callers can rely on
- * try/catch instead of inspecting every result.
- */
+function parseRateLimitHeaders(headers, envelopeRetryAfter) {
+    const num = (raw) => {
+        if (raw == null)
+            return undefined;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : undefined;
+    };
+    const info = {
+        limit: num(headers.get('x-ratelimit-limit')),
+        remaining: num(headers.get('x-ratelimit-remaining')),
+        reset: num(headers.get('x-ratelimit-reset')),
+        retryAfter: num(headers.get('retry-after')) ?? (typeof envelopeRetryAfter === 'number' ? envelopeRetryAfter : undefined),
+    };
+    const hasAny = Object.values(info).some((v) => v !== undefined);
+    return hasAny ? info : null;
+}
+function isConnectionDropError(err) {
+    const code = err?.code;
+    if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNREFUSED')
+        return true;
+    const msg = String(err?.message ?? '');
+    return /client is closed|connection closed|socket hang up|write failed/i.test(msg);
+}
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
 function unwrapEnvelope(res) {
     if (res && typeof res === 'object') {
         if (res.success === false || res.ok === false) {
             const err = res.error ?? {};
-            throw new TypeTubeError(err.message || res.message || 'Request failed', err.code || 'REQUEST_FAILED', err.status ?? res.status ?? 500, err.details);
+            const error = new TypeTubeError(err.message || res.message || 'Request failed', err.code || 'REQUEST_FAILED', err.status ?? res.status ?? 500, err.details);
+            const retryAfter = err.retryAfter ?? res.retryAfter;
+            if (typeof retryAfter === 'number') {
+                error.retryAfter = retryAfter;
+                error.rateLimit = { retryAfter };
+            }
+            throw error;
         }
         if (res.ok === true && 'data' in res)
             return res.data;
@@ -91,21 +113,27 @@ export class TypeTubeClient {
     transport;
     timeoutMs;
     autoAuth;
+    autoRefreshToken;
+    autoReconnect;
+    retryOn429;
+    maxRateLimitRetries;
+    maxRetryAfterSeconds;
     origin;
     authConfig;
     token;
     neat = null;
     connectPromise = null;
-    /**
-     * @param options Connection + auth config. Defaults to a local `neat`
-     * (raw-TCP RPC) transport on `127.0.0.1:3001`.
-     */
     constructor(options = {}) {
-        this.transport = options.transport ?? 'neat';
-        this.host = options.host ?? '127.0.0.1';
-        this.port = options.port ?? 3001;
+        this.transport = options.transport === 'rest' ? 'rest' : 'rpc';
+        this.host = options.host ?? 'api.typetube.xyz';
+        this.port = options.port ?? 5678;
         this.timeoutMs = options.timeoutMs ?? 30_000;
         this.autoAuth = options.autoAuth ?? true;
+        this.autoRefreshToken = options.autoRefreshToken ?? true;
+        this.autoReconnect = options.autoReconnect ?? true;
+        this.retryOn429 = options.retryOn429 ?? false;
+        this.maxRateLimitRetries = options.maxRateLimitRetries ?? 2;
+        this.maxRetryAfterSeconds = options.maxRetryAfterSeconds ?? 60;
         this.origin = options.origin;
         if (options.baseUrl) {
             this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -117,8 +145,13 @@ export class TypeTubeClient {
                     this.port = parseInt(parsed.port, 10);
             }
             catch {
-                /* ignore invalid URL; fall back to host/port */
             }
+        }
+        else if (!options.host && !options.port) {
+            this.baseUrl = 'https://api.typetube.xyz';
+        }
+        else if (this.port === 443) {
+            this.baseUrl = `https://${this.host}`;
         }
         else {
             this.baseUrl = `http://${this.host}:${this.port}`;
@@ -130,11 +163,9 @@ export class TypeTubeClient {
         };
         this.token = this.authConfig.token;
     }
-    /** True when the transport is usable (always true for REST). */
     get isConnected() {
         return this.transport === 'rest' || (this.neat !== null && this.neat.isConnected && !this.neat.closed);
     }
-    /** Open the RPC connection (no-op for REST). Safe to call repeatedly. */
     async connect() {
         if (this.transport === 'rest')
             return;
@@ -160,7 +191,6 @@ export class TypeTubeClient {
         })();
         return this.connectPromise;
     }
-    /** Close the RPC connection and release resources. */
     disconnect() {
         if (this.neat) {
             this.neat.close();
@@ -168,26 +198,19 @@ export class TypeTubeClient {
         }
         this.connectPromise = null;
     }
-    /** Alias for {@link disconnect}. */
     close() {
         this.disconnect();
     }
-    /** Dispose support: `await using client = new TypeTubeClient()`. */
     [Symbol.dispose]() {
         this.disconnect();
     }
-    /**
-     * Authenticate. If an API key is configured it is exchanged for a session
-     * token; otherwise an existing token is used. Called automatically by every
-     * request when `autoAuth` is on, so usually you don't need to call it.
-     */
     async auth(credentials) {
         if (credentials) {
             this.authConfig = { ...this.authConfig, ...credentials };
             if (credentials.token)
                 this.token = credentials.token;
         }
-        if (this.transport === 'neat')
+        if (this.transport === 'rpc')
             await this.connect();
         const apiKey = this.authConfig.apiKey ?? this.authConfig.api_key;
         if (apiKey)
@@ -196,7 +219,6 @@ export class TypeTubeClient {
             return { authenticated: true, token: this.token };
         throw new TypeTubeError('API key or token is required', 'UNAUTHORIZED', 401);
     }
-    /** Exchange an API key for a short-lived session token (SRT). */
     async exchangeToken(apiKey) {
         const key = apiKey ?? this.authConfig.apiKey ?? this.authConfig.api_key;
         if (!key) {
@@ -207,7 +229,6 @@ export class TypeTubeClient {
             this.token = res.token;
         return res;
     }
-    /** Round-trip latency check. */
     async ping() {
         const start = Date.now();
         if (this.transport === 'rest') {
@@ -218,18 +239,73 @@ export class TypeTubeClient {
         const latency = await this.neat.ping(this.timeoutMs);
         return { pong: true, latencyMs: latency || Date.now() - start };
     }
-    /**
-     * Low-level escape hatch: call any server method directly. Returns the
-     * unwrapped data and throws `TypeTubeError` on an error envelope.
-     */
     async rpc(method, params = {}, opts) {
         return this.request(method, params, opts);
     }
     async request(method, params = {}, opts) {
+        const isAuthCall = method === 'auth/token';
+        const apiKey = this.authConfig.apiKey ?? this.authConfig.api_key;
+        let refreshedToken = false;
+        let reconnected = false;
+        let rateLimitRetries = 0;
+        for (;;) {
+            try {
+                return await this.performRequest(method, params, opts);
+            }
+            catch (err) {
+                // 1) Expired/invalid SRT token -> re-exchange the API key once and retry.
+                if (!isAuthCall &&
+                    this.autoRefreshToken &&
+                    !refreshedToken &&
+                    !!this.token &&
+                    !!apiKey &&
+                    err instanceof TypeTubeError &&
+                    err.statusCode === 401) {
+                    refreshedToken = true;
+                    this.token = undefined;
+                    try {
+                        await this.exchangeToken(apiKey);
+                    }
+                    catch {
+                        throw err; // refresh failed -> surface the original auth error
+                    }
+                    continue;
+                }
+                // 2) Dropped neat socket -> reconnect once and retry.
+                if (this.transport === 'rpc' &&
+                    this.autoReconnect &&
+                    !reconnected &&
+                    !isAuthCall &&
+                    isConnectionDropError(err)) {
+                    reconnected = true;
+                    this.disconnect();
+                    try {
+                        await this.connect();
+                    }
+                    catch {
+                        throw err;
+                    }
+                    continue;
+                }
+                // 3) Rate limited -> optionally wait out retryAfter and retry.
+                if (this.retryOn429 &&
+                    err instanceof TypeTubeError &&
+                    err.statusCode === 429 &&
+                    rateLimitRetries < this.maxRateLimitRetries) {
+                    const waitSec = Math.min(err.retryAfter ?? 1, this.maxRetryAfterSeconds);
+                    rateLimitRetries++;
+                    await sleep(Math.max(0, waitSec) * 1000);
+                    continue;
+                }
+                throw err;
+            }
+        }
+    }
+    async performRequest(method, params = {}, opts) {
         const cleaned = cleanParams(params);
         const apiKey = this.authConfig.apiKey ?? this.authConfig.api_key;
         const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
-        if (this.transport === 'neat') {
+        if (this.transport === 'rpc') {
             await this.connect();
             const payload = { ...cleaned };
             if (this.autoAuth && method !== 'auth/token') {
@@ -245,7 +321,11 @@ export class TypeTubeClient {
         const target = opts?.restPath ?? method;
         const path = target.startsWith('/') ? target : `/${target}`;
         const httpMethod = opts?.httpMethod ?? 'GET';
-        const headers = { Accept: 'application/json' };
+        const headers = {
+            Accept: 'application/x-neatpack, application/json',
+            'Accept-Encoding': 'gzip',
+            'X-TypeTube-Format': 'neatpack',
+        };
         if (this.token)
             headers.Authorization = `Bearer ${this.token}`;
         else if (apiKey)
@@ -264,14 +344,33 @@ export class TypeTubeClient {
             fullUrl += buildQueryString(cleaned);
         }
         const res = await fetch(fullUrl, init);
-        const json = (await res.json().catch(() => ({})));
+        const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+        let json = {};
+        if (contentType.includes('application/x-neatpack')) {
+            let rawBuf = Buffer.from(await res.arrayBuffer());
+            if (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
+                rawBuf = gunzipSync(rawBuf);
+            }
+            const decoded = unpack(rawBuf);
+            if (decoded && typeof decoded === 'object')
+                json = decoded;
+        }
+        else {
+            json = (await res.json().catch(() => ({})));
+        }
         if (!res.ok || json.ok === false || json.success === false) {
             const errObj = json.error ?? {};
-            throw new TypeTubeError(errObj.message || json.message || `HTTP ${res.status}`, errObj.code || 'HTTP_ERROR', errObj.status ?? res.status, errObj.details);
+            const error = new TypeTubeError(errObj.message || json.message || `HTTP ${res.status}`, errObj.code || 'HTTP_ERROR', errObj.status ?? res.status, errObj.details);
+            const rateLimit = parseRateLimitHeaders(res.headers, errObj.retryAfter);
+            if (rateLimit) {
+                error.rateLimit = rateLimit;
+                if (typeof rateLimit.retryAfter === 'number')
+                    error.retryAfter = rateLimit.retryAfter;
+            }
+            throw error;
         }
         return ('data' in json ? json.data : json);
     }
-    /** Attach client-bound download helpers to a resolved media object. */
     attach(result) {
         if (result && typeof result === 'object') {
             Object.defineProperties(result, {
@@ -294,16 +393,6 @@ export class TypeTubeClient {
         }
         return result;
     }
-    // ─── Resolution ──────────────────────────────────────────────────────────
-    /**
-     * Resolve a track/video from any URL or search query. Pass `platform` to
-     * target a specific source; otherwise the server auto-detects.
-     *
-     * ```ts
-     * const song = await client.resolve('blinding lights', { platform: 'youtube-music' });
-     * await song.downloadAudio({ output: './song.m4a' });
-     * ```
-     */
     async resolve(input, options) {
         const { params, control } = splitOptions(options);
         const merged = normalizeInput(input, params);
@@ -312,7 +401,6 @@ export class TypeTubeClient {
         const method = base ?? 'resolve';
         return this.attach(await this.request(method, merged, control));
     }
-    /** Convenience: resolve by search query (forces query mode even for URL-like text). */
     async search(query, options) {
         const { params, control } = splitOptions(options);
         const base = canonicalPlatform(params.platform);
@@ -320,17 +408,14 @@ export class TypeTubeClient {
         const method = base ?? 'resolve';
         return this.attach(await this.request(method, { ...params, q: query }, control));
     }
-    /** Resolve via the universal *music* pipeline. */
     async music(input, options) {
         const { params, control } = splitOptions(options);
         return this.attach(await this.request('music', normalizeInput(input, params), control));
     }
-    /** Resolve via the universal *media* pipeline. */
     async media(input, options) {
         const { params, control } = splitOptions(options);
         return this.attach(await this.request('media', normalizeInput(input, params), control));
     }
-    /** Resolve a photo/image post (X, Pinterest, …). */
     async photo(input, options) {
         const { params, control } = splitOptions(options);
         const merged = normalizeInput(input, params);
@@ -339,8 +424,6 @@ export class TypeTubeClient {
         const method = base ?? 'photo';
         return this.attach(await this.request(method, merged, control));
     }
-    // ─── Lyrics / subtitles ─────────────────────────────────────────────────
-    /** Fetch (optionally time-synced) lyrics. */
     async lyrics(input, options) {
         const { params, control } = splitOptions(options);
         const merged = normalizeInput(input, params);
@@ -349,7 +432,6 @@ export class TypeTubeClient {
         const method = base ? `${base}/lyrics` : 'music/lyrics';
         return this.request(method, merged, control);
     }
-    /** Fetch YouTube subtitles/captions. */
     async subtitles(input, options) {
         const { params, control } = splitOptions(options);
         const merged = normalizeInput(input, params);
@@ -357,8 +439,6 @@ export class TypeTubeClient {
             merged.q = merged.id;
         return this.request('youtube/subtitles', merged, control);
     }
-    // ─── Playlists ──────────────────────────────────────────────────────────
-    /** Fetch a playlist/album. Pass `platform` to target a specific source. */
     async playlist(input, options) {
         const { params, control } = splitOptions(options);
         const merged = normalizeInput(input, params);
@@ -367,51 +447,79 @@ export class TypeTubeClient {
         const method = base ? `${base}/playlist` : 'music/playlist';
         return this.request(method, merged, control);
     }
-    // ─── YouTube Music browse ───────────────────────────────────────────────
-    /** YouTube Music: tracks queued up next after `id`. */
+    async mediaPlaylist(input, options) {
+        const { params, control } = splitOptions(options);
+        const merged = normalizeInput(input, params);
+        delete merged.platform;
+        return this.request('media/playlist', merged, control);
+    }
     async upNext(id, options) {
         const { params, control } = splitOptions(options);
-        return this.request('youtube/music/upnext', normalizeInput(id, params), control);
+        const merged = normalizeInput(id, params);
+        const base = canonicalPlatform(merged.platform);
+        delete merged.platform;
+        const method = base === 'youtube' ? 'youtube/upnext' : 'youtube/music/upnext';
+        return this.request(method, merged, control);
     }
-    /** YouTube Music: tracks related to `id`. */
     async related(id, options) {
         const { params, control } = splitOptions(options);
         return this.request('youtube/music/related', normalizeInput(id, params), control);
     }
-    /** YouTube Music: an artist's catalog. */
+    async radio(input, options) {
+        const opts = typeof input === 'string' ? options : input;
+        const { params, control } = splitOptions(opts);
+        delete params.platform;
+        if (typeof input === 'string') {
+            const s = input.trim();
+            if (!s)
+                throw new TypeTubeError('Artist, playlist, or cursor is required', 'INVALID_INPUT', 400);
+            if (/^(PL|OLAK|RD|UU|FL|LP|LL)/.test(s) || s.includes('list='))
+                params.playlist = s;
+            else
+                params.artist = s;
+        }
+        return this.request('youtube/music/radio', params, control);
+    }
     async artist(id, options) {
         const { params, control } = splitOptions(options);
         return this.request('youtube/music/artist', normalizeInput(id, params), control);
     }
-    /** YouTube Music: an album's tracks. */
     async album(id, options) {
         const { params, control } = splitOptions(options);
         return this.request('youtube/music/album', normalizeInput(id, params), control);
     }
-    /** YouTube Music: search autocomplete suggestions. */
+    async charts(options) {
+        const { params, control } = splitOptions(options);
+        delete params.platform;
+        return this.request('youtube/music/charts', params, control);
+    }
+    async newReleases(options) {
+        const { params, control } = splitOptions(options);
+        delete params.platform;
+        return this.request('youtube/music/new-releases', params, control);
+    }
+    async moods(idOrOptions, options) {
+        const opts = typeof idOrOptions === 'string' ? options : idOrOptions;
+        const { params, control } = splitOptions(opts);
+        delete params.platform;
+        if (typeof idOrOptions === 'string')
+            params.id = idOrOptions;
+        return this.request('youtube/music/moods', params, control);
+    }
     async suggestions(query) {
         return this.request('youtube/music/suggestions', { q: query });
     }
-    // ─── Account ────────────────────────────────────────────────────────────
-    /** Current API key's quota/plan summary. */
     async quota() {
         return this.request('me/quota');
     }
-    // ─── Downloads ──────────────────────────────────────────────────────────
-    /**
-     * Download the best (or selected) audio stream. Accepts a URL/query OR an
-     * already-resolved media object (avoids re-resolving).
-     */
     async downloadAudio(input, options) {
         const media = isMediaResult(input) ? input : await this.resolve(input);
         return downloadAudio(media, options);
     }
-    /** Download the best (or selected) video stream. Accepts a URL/query or resolved media. */
     async downloadVideo(input, options) {
         const media = isMediaResult(input) ? input : await this.resolve(input);
         return downloadVideo(media, options);
     }
-    /** Download a muxed audio+video file (uses ffmpeg only when needed). Accepts a URL/query or resolved media. */
     async downloadMedia(input, options) {
         const media = isMediaResult(input) ? input : await this.resolve(input);
         return downloadMedia(media, options);
